@@ -3116,9 +3116,9 @@ export const SettingsScreen: React.FC = () => {
             setEditingCustomFood(undefined);
           }}
           onSave={(food) => {
-            StorageService.saveCustomFood(food);
+            const saved = StorageService.saveCustomFood(food);
             setCustomFoods(StorageService.getCustomFoods());
-            flashMessage(`已儲存自訂飲食「${food.name}」！`);
+            flashMessage(`已儲存自訂飲食「${saved.name}」！`);
           }}
         />
       )}
@@ -3215,6 +3215,14 @@ export const SettingsScreen: React.FC = () => {
                         {/* 1. 名稱 & 膠囊 */}
                         <div className="flex items-center gap-1.5 min-w-0 max-w-full">
                           <span className="font-bold text-sm text-slate-800 truncate min-w-0 shrink">{cf.name}</span>
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-md whitespace-nowrap shrink-0">
+                            自訂
+                          </span>
+                          {cf.cloudDocId && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 bg-sky-50 text-sky-700 border border-sky-200 rounded-md whitespace-nowrap shrink-0">
+                              雲端
+                            </span>
+                          )}
                         </div>
 
                         {/* 2. 品牌 */}

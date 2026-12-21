@@ -52,6 +52,13 @@ export interface FoodRecord {
   isOpenFood?: boolean;
 }
 
+export type CloudFoodSource =
+  | 'cloud_foods'
+  | 'open_foods'
+  | 'family_foods'
+  | 'mcdonald_foods'
+  | 'subway_foods';
+
 export interface CustomFood {
   id: string;
   name: string;
@@ -71,6 +78,9 @@ export interface CustomFood {
   updatedAt?: number;
   aiSource?: 'vision' | 'estimation';
   isSharedToCloud?: boolean;
+  cloudDocId?: string;
+  cloudSource?: CloudFoodSource;
+  cloudUpdatedAt?: number;
 }
 
 export interface CloudFood {
@@ -121,6 +131,11 @@ export interface FoodSearchResult {
   lastLoggedProtein?: number;
   lastLoggedFat?: number;
   isOpenFood?: boolean;
+  cloudDocId?: string;
+  cloudSource?: CloudFoodSource;
+  cloudUpdatedAt?: number;
+  updatedAt?: number;
+  isSharedToCloud?: boolean;
 }
 
 export type CarbCycleType = 'HIGH' | 'MEDIUM' | 'LOW' | 'CUSTOM';

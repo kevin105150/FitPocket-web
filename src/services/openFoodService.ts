@@ -284,8 +284,12 @@ export const OpenFoodService = {
             imageUrl: data.imageUrl,
             isLocalPreset: false,
             isUserCustom: false,
-            isCloudPreset: false,
+            isCloudPreset: true,
             isOpenFood: true,
+            cloudDocId: String(docSnap.id || data.id || ''),
+            cloudSource: 'open_foods',
+            cloudUpdatedAt: Number(data.updatedAt) || 0,
+            updatedAt: Number(data.updatedAt) || 0,
             barcode: data.barcode,
           });
         }

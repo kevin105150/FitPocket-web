@@ -3,6 +3,7 @@ import {
   AiKeySource,
   ApiUsageStats,
   CarbCycleType,
+  CloudFoodSource,
   CustomFood,
   DailyConfig,
   DeletedRecord,
@@ -31,6 +32,12 @@ import { DriveStorageService } from './driveStorage';
 import { encryptApiKey, decryptApiKey } from '../utils/encryption';
 
 import { dbGet, dbSet, dbKeys } from '../lib/db';
+import {
+  IncomingCloudFoodPayload,
+  dedupeCustomFoodsSafe,
+  mergeCloudFoodsIntoLocalCustom,
+  upsertCustomFoodInList,
+} from '../utils/foodIdentity';
 
 const STORAGE_KEYS = {
   FOOD_RECORDS: 'fitpocket_food_records',
@@ -556,17 +563,60 @@ export const StorageService = {
   },
   saveCustomFood(food: CustomFood): CustomFood {
     const all = this.getCustomFoods();
-    const finalBrand = (food.brand || '').trim() || '自訂';
-    const updatedFood = { ...food, brand: finalBrand, updatedAt: Date.now() };
-    const index = all.findIndex((f) => f.id === food.id || (f.name.trim() === food.name.trim() && (f.brand || '').trim() === finalBrand));
-    if (index >= 0) {
-      all[index] = updatedFood;
-    } else {
-      all.unshift(updatedFood);
-    }
-    setItem(STORAGE_KEYS.CUSTOM_FOODS, all);
+    const { list, saved } = upsertCustomFoodInList(all, food);
+    setItem(STORAGE_KEYS.CUSTOM_FOODS, list);
+    notifyDataChange();
     this.saveToCloud();
-    return updatedFood;
+    return saved;
+  },
+  updateCustomFoodCloudMeta(
+    id: string,
+    meta: { cloudDocId?: string; cloudSource?: CloudFoodSource; cloudUpdatedAt?: number }
+  ): CustomFood | null {
+    const cleanId = (id || '').trim();
+    if (!cleanId) return null;
+    const all = this.getCustomFoods();
+    let index = all.findIndex((f) => f.id === cleanId);
+    if (index < 0 && cleanId.startsWith('custom_')) {
+      const stripped = cleanId.slice('custom_'.length);
+      if (stripped) index = all.findIndex((f) => f.id === stripped);
+    }
+    if (index < 0) return null;
+
+    const existing = all[index];
+    const nextCloudDocId = meta.cloudDocId !== undefined ? meta.cloudDocId : existing.cloudDocId;
+    const nextCloudSource = meta.cloudSource !== undefined ? meta.cloudSource : existing.cloudSource;
+    const nextCloudUpdatedAt = meta.cloudUpdatedAt !== undefined ? meta.cloudUpdatedAt : existing.cloudUpdatedAt;
+
+    if (
+      nextCloudDocId === existing.cloudDocId &&
+      nextCloudSource === existing.cloudSource &&
+      nextCloudUpdatedAt === existing.cloudUpdatedAt
+    ) {
+      return existing;
+    }
+
+    const updated: CustomFood = {
+      ...existing,
+      id: existing.id, // Never mutate fixed ID
+      cloudDocId: nextCloudDocId,
+      cloudSource: nextCloudSource,
+      cloudUpdatedAt: nextCloudUpdatedAt,
+    };
+    all[index] = updated;
+    setItem(STORAGE_KEYS.CUSTOM_FOODS, all);
+    notifyDataChange();
+    this.saveToCloud();
+    return updated;
+  },
+  mergeCloudFoods(cloudFoods: IncomingCloudFoodPayload[]): CustomFood[] {
+    const local = this.getCustomFoods();
+    const merged = mergeCloudFoodsIntoLocalCustom(local, cloudFoods);
+    if (JSON.stringify(merged) !== JSON.stringify(local)) {
+      setItem(STORAGE_KEYS.CUSTOM_FOODS, merged);
+      notifyDataChange();
+    }
+    return merged;
   },
   deleteCustomFood(id: string): void {
     const all = this.getCustomFoods().filter((f) => f.id !== id);
@@ -590,8 +640,10 @@ export const StorageService = {
       const potassium = cf.potassium !== undefined ? cf.potassium : (cf.potassiumPer100g !== undefined ? cf.potassiumPer100g : 0);
       const servingAmount = cf.servingAmount !== undefined ? cf.servingAmount : (cf.defaultServingAmount !== undefined ? cf.defaultServingAmount : 100);
 
+      const rawId = String(cf.id || '');
+      const displayId = rawId.startsWith('custom_') ? rawId : `custom_${rawId}`;
       return {
-        id: `custom_${cf.id}`,
+        id: displayId,
         name: cf.name,
         brand: cf.brand || '自訂',
         calories,
@@ -607,6 +659,12 @@ export const StorageService = {
         imageUrl: cf.imageUrl,
         isLocalPreset: false,
         isUserCustom: true,
+        isCloudPreset: Boolean(cf.cloudDocId),
+        cloudDocId: cf.cloudDocId,
+        cloudSource: cf.cloudSource,
+        cloudUpdatedAt: cf.cloudUpdatedAt,
+        updatedAt: cf.updatedAt,
+        isSharedToCloud: cf.isSharedToCloud,
         barcode: cf.barcode,
       };
     });
@@ -1486,14 +1544,14 @@ export const StorageService = {
         localChanged = true;
       }
 
-      // 2. Custom Foods (Merge by id, newer updatedAt wins)
+      // 2. Custom Foods (Merge strictly by fixed id, newer updatedAt wins, never merge distinct custom IDs)
       const localCustom = this.getCustomFoods();
       const incomingCustom = (incoming.customFoods || []).map((cf: any) => ({
         ...cf,
         updatedAt: cf.updatedAt || cf.createdAt || 0,
       }));
       const customRes = this.mergeCollectionsWithCounts(localCustom, incomingCustom, 'id', 'updatedAt');
-      let mergedCustom = filterOutDeleted(customRes.merged, 'id', 'updatedAt');
+      let mergedCustom = dedupeCustomFoodsSafe(filterOutDeleted(customRes.merged, 'id', 'updatedAt'));
       counts.custom = customRes.addedCount + customRes.updatedCount;
       if (JSON.stringify(mergedCustom) !== JSON.stringify(localCustom)) {
         setItem(STORAGE_KEYS.CUSTOM_FOODS, mergedCustom);

@@ -40,6 +40,11 @@ import { CustomFoodModal } from './CustomFoodModal';
 import { GoalSettingModal } from './GoalSettingModal';
 import { useModalBackHandler } from '../hooks/useModalBackHandler';
 import { getTodayString } from '../utils/dateUtils';
+import {
+  extractCloudLinkFromId,
+  generateStableCustomFoodId,
+  hasCustomId,
+} from '../utils/foodIdentity';
 
 interface DietTrackerProps {
   currentDate: string;
@@ -803,8 +808,19 @@ export const DietTracker: React.FC<DietTrackerProps> = ({
     isUserCustom?: boolean;
     aiSource?: 'vision' | 'estimation';
   }) => {
+    const rawId = (food.id || '').trim();
+    const extracted = extractCloudLinkFromId(rawId);
+    const cleanedAiId = rawId
+      ? `custom_${rawId.replace(/^(ai_photo_|ai_est_|ai_estimation_|ai_)/, '')}`
+      : generateStableCustomFoodId();
+    const stableId =
+      rawId && rawId.startsWith('custom_')
+        ? rawId
+        : rawId && hasCustomId(rawId) && !rawId.startsWith('ai_')
+        ? rawId
+        : cleanedAiId;
     const customToSave: CustomFood = {
-      id: food.id && food.id.startsWith('custom_') ? food.id : `custom_${(food.id || Date.now()).toString().replace(/^(ai_photo_|ai_est_|ai_estimation_|ai_)/, '')}`,
+      id: stableId,
       name: food.name,
       brand: food.brand || (food.aiSource ? 'AI辨識' : '自訂'),
       servingAmount: food.servingAmount || 100,
@@ -821,9 +837,23 @@ export const DietTracker: React.FC<DietTrackerProps> = ({
       imageUrl: food.imageUrl,
       updatedAt: Date.now(),
       isSharedToCloud: true,
+      cloudDocId: extracted.cloudDocId,
+      cloudSource: extracted.cloudSource,
     };
-    StorageService.saveCustomFood(customToSave);
-    CloudFoodService.uploadInBackground(customToSave);
+    const saved = StorageService.saveCustomFood(customToSave);
+    CloudFoodService.uploadInBackground(
+      saved,
+      { oldCloudDocId: saved.cloudDocId, oldCloudSource: saved.cloudSource },
+      (res) => {
+        if (res.success && res.cloudDocId) {
+          StorageService.updateCustomFoodCloudMeta(saved.id, {
+            cloudDocId: res.cloudDocId,
+            cloudSource: res.cloudSource,
+            cloudUpdatedAt: res.cloudUpdatedAt,
+          });
+        }
+      }
+    );
   };
 
   // Handle fast add food directly from search modal
@@ -946,15 +976,14 @@ export const DietTracker: React.FC<DietTrackerProps> = ({
     refreshRecords();
   };
 
-  // Handle save custom food
+  // Handle save custom food (cloud upload is coordinated inside CustomFoodModal for CUSTOM mode)
   const handleSaveCustomFood = (customFood: CustomFood, consumedAmount: number) => {
-    StorageService.saveCustomFood(customFood);
-    CloudFoodService.uploadInBackground(customFood);
+    const saved = StorageService.saveCustomFood(customFood);
     
-    const ratio = consumedAmount / (customFood.servingAmount || 1);
+    const ratio = consumedAmount / (saved.servingAmount || 1);
     const record: FoodRecord = {
       id: 'record_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
-      sourceFoodId: customFood.id,
+      sourceFoodId: saved.id,
       name: customFood.name,
       brand: customFood.brand,
       barcode: customFood.barcode,
@@ -1425,6 +1454,10 @@ export const DietTracker: React.FC<DietTrackerProps> = ({
              servingAmount: foodForPortion.servingAmount || 100,
              servingUnit: foodForPortion.servingUnit || 'g',
              aiSource: foodForPortion.aiSource,
+             isSharedToCloud: foodForPortion.isSharedToCloud,
+             cloudDocId: foodForPortion.cloudDocId,
+             cloudSource: foodForPortion.cloudSource,
+             cloudUpdatedAt: foodForPortion.cloudUpdatedAt,
           }}
           initialConsumedAmount={(() => {
              if (foodForPortion.lastLoggedAmount !== undefined && foodForPortion.lastLoggedAmount !== null && foodForPortion.lastLoggedAmount > 0) {
@@ -1454,29 +1487,48 @@ export const DietTracker: React.FC<DietTrackerProps> = ({
             setFoodForPortion(null);
             setShowAddFood(true);
           }}
-          onSave={(food, consumedAmount, mealType) => {
+          onSave={(food, consumedAmount, mealType, syncOptions) => {
              const targetMeal = mealType || selectedMealForAdd || getSmartMealType();
-             // AI 辨識或自訂食品時，只有按下儲存確認，才會存入自訂食品資料庫與雲端
-             const isAiOrCustom = food.aiSource || food.id?.startsWith('ai_') || food.id?.startsWith('custom_') || foodForPortion?.isUserCustom || foodForPortion?.aiSource;
+             // AI 辨識、自訂食品或使用者修改過的雲端食品，儲存後皆保留固定自訂 ID
+             const isAiOrCustom =
+               food.aiSource ||
+               food.id?.startsWith('ai_') ||
+               food.id?.startsWith('custom_') ||
+               foodForPortion?.isUserCustom ||
+               foodForPortion?.aiSource ||
+               Boolean(syncOptions?.oldCloudDocId);
              let targetSourceId = food.id;
 
              if (isAiOrCustom) {
-                targetSourceId = food.id?.startsWith('custom_') 
-                   ? food.id 
-                   : `custom_${food.id.replace(/^(ai_photo_|ai_est_|ai_estimation_|ai_)/, '')}`;
-                
+                const rawExistingId = (foodForPortion?.id || food.id || '').trim();
+                const isAlreadyCustom = hasCustomId(rawExistingId) && !rawExistingId.startsWith('ai_');
+                targetSourceId = isAlreadyCustom
+                  ? rawExistingId
+                  : (hasCustomId(food.id) ? food.id : generateStableCustomFoodId());
+
                 const customToSave: CustomFood = {
                    ...food,
                    id: targetSourceId,
                    updatedAt: Date.now(),
+                   cloudDocId: food.cloudDocId ?? syncOptions?.oldCloudDocId,
+                   cloudSource: food.cloudSource ?? syncOptions?.oldCloudSource,
                 };
                 
-                // 1. 儲存至自訂食品（會自動觸發同步備份至個人 Google Drive）
-                StorageService.saveCustomFood(customToSave);
+                // 1. 以固定 ID 原地儲存至自訂食品（自動觸發同步備份至個人 Google Drive）
+                const savedCustom = StorageService.saveCustomFood(customToSave);
+                targetSourceId = savedCustom.id;
 
-                // 2. 只有開啟公共雲端 (isSharedToCloud 有勾選) 時，才同步進公共網路資料庫
+                // 2. 有勾選同步公共雲端時：先寫入新雲端文件，再清理舊 docId
                 if (food.isSharedToCloud) {
-                   CloudFoodService.uploadInBackground(customToSave);
+                   CloudFoodService.uploadInBackground(savedCustom, syncOptions, (res) => {
+                      if (res.success && res.cloudDocId) {
+                         StorageService.updateCustomFoodCloudMeta(savedCustom.id, {
+                            cloudDocId: res.cloudDocId,
+                            cloudSource: res.cloudSource,
+                            cloudUpdatedAt: res.cloudUpdatedAt,
+                         });
+                      }
+                   });
                 }
              }
 
@@ -1627,11 +1679,18 @@ export const DietTracker: React.FC<DietTrackerProps> = ({
                 };
              }
              const customFoods = StorageService.getCustomFoods();
-             const matchedCustom = customFoods.find(cf => 
-               cf.id === editingRecord.sourceFoodId || 
-               cf.id === editingRecord.id || 
-               (cf.name === editingRecord.name && cf.brand === editingRecord.brand)
-             );
+             const recSourceId = (editingRecord.sourceFoodId || '').trim();
+             const matchedCustom =
+               customFoods.find((cf) =>
+                 recSourceId &&
+                 (cf.id === recSourceId ||
+                   `custom_${cf.id}` === recSourceId ||
+                   cf.id === recSourceId.replace(/^custom_/, ''))
+               ) ||
+               customFoods.find((cf) => cf.id === editingRecord.id) ||
+               (!recSourceId
+                 ? customFoods.find((cf) => cf.name === editingRecord.name && cf.brand === editingRecord.brand)
+                 : undefined);
              if (matchedCustom && Number(matchedCustom.servingAmount) > 0) {
                 return {
                    ...matchedCustom,
@@ -1679,26 +1738,58 @@ export const DietTracker: React.FC<DietTrackerProps> = ({
           })()}
           initialConsumedAmount={editingRecord.loggedAmount}
           onClose={() => setEditingRecord(null)}
-          onSave={(food, consumedAmount) => {
+          onSave={(food, consumedAmount, _mealType, syncOptions) => {
              const ratio = consumedAmount / (food.servingAmount || 1);
+             let linkedSourceId = editingRecord.sourceFoodId;
 
-             // 如果這筆紀錄有 sourceFoodId 且是自訂食品，同步更新自訂食品庫的基準數值
-             if (editingRecord.sourceFoodId && editingRecord.sourceFoodId.startsWith('custom_')) {
+             // 如果這筆紀錄關聯到自訂食品，一律以原本的固定 ID 原地更新
+             const existingCustomFoods = StorageService.getCustomFoods();
+             const existingCustom = existingCustomFoods.find(
+               (cf) =>
+                 (editingRecord.sourceFoodId &&
+                   (cf.id === editingRecord.sourceFoodId ||
+                     `custom_${cf.id}` === editingRecord.sourceFoodId ||
+                     cf.id === editingRecord.sourceFoodId.replace(/^custom_/, ''))) ||
+                 cf.id === food.id
+             );
+
+             if (existingCustom || (editingRecord.sourceFoodId && hasCustomId(editingRecord.sourceFoodId))) {
+                const targetId = existingCustom ? existingCustom.id : editingRecord.sourceFoodId!;
                 const updatedCustom: CustomFood = {
                    ...food,
-                   id: editingRecord.sourceFoodId,
+                   id: targetId,
                    updatedAt: Date.now(),
+                   cloudDocId: food.cloudDocId ?? existingCustom?.cloudDocId ?? syncOptions?.oldCloudDocId,
+                   cloudSource: food.cloudSource ?? existingCustom?.cloudSource ?? syncOptions?.oldCloudSource,
+                   cloudUpdatedAt: existingCustom?.cloudUpdatedAt,
                 };
-                StorageService.saveCustomFood(updatedCustom);
+                const savedCustom = StorageService.saveCustomFood(updatedCustom);
+                linkedSourceId = savedCustom.id;
                 
-                // 如果有勾選同步，也上傳至雲端
+                // 如果有勾選同步，先寫新雲端文件再刪舊文件
                 if (food.isSharedToCloud) {
-                   CloudFoodService.uploadInBackground(updatedCustom);
+                   CloudFoodService.uploadInBackground(
+                      savedCustom,
+                      {
+                        oldCloudDocId: syncOptions?.oldCloudDocId ?? existingCustom?.cloudDocId,
+                        oldCloudSource: syncOptions?.oldCloudSource ?? existingCustom?.cloudSource,
+                      },
+                      (res) => {
+                        if (res.success && res.cloudDocId) {
+                           StorageService.updateCustomFoodCloudMeta(savedCustom.id, {
+                              cloudDocId: res.cloudDocId,
+                              cloudSource: res.cloudSource,
+                              cloudUpdatedAt: res.cloudUpdatedAt,
+                           });
+                        }
+                      }
+                   );
                 }
              }
 
              const record: FoodRecord = {
                 ...editingRecord,
+                sourceFoodId: linkedSourceId,
                 name: food.name,
                 brand: food.brand,
                 calories: Math.round(food.calories * ratio * 10) / 10,

@@ -1,15 +1,32 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { X, Save, Sparkles, AlertCircle, ChevronDown, CloudUpload, AlertTriangle, CheckCircle2, Plus, Minus, Camera, HardDrive, Check } from 'lucide-react';
-import { CloudFood, CustomFood, MealType } from '../types';
+import { CloudFood, CloudFoodSource, CustomFood, MealType } from '../types';
 import { MacroCalorieVerifier } from './MacroCalorieVerifier';
 import { CloudFoodService, isTfdaFood, normalizeBrandName, isFoodInfoModified } from '../services/cloudFoodService';
+import { StorageService } from '../services/storage';
+import {
+  extractCloudLinkFromId,
+  generateStableCustomFoodId,
+  hasCustomId,
+  resolveCloudDocIdChange,
+} from '../utils/foodIdentity';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { useModalBackHandler } from '../hooks/useModalBackHandler';
 import { getCurrentDefaultMealType } from '../utils/mealUtils';
 
+export interface CustomFoodSaveSyncOptions {
+  oldCloudDocId?: string;
+  oldCloudSource?: CloudFoodSource;
+}
+
 interface CustomFoodModalProps {
   onClose: () => void;
-  onSave: (food: CustomFood, consumedAmount: number, mealType?: MealType) => void;
+  onSave: (
+    food: CustomFood,
+    consumedAmount: number,
+    mealType?: MealType,
+    syncOptions?: CustomFoodSaveSyncOptions
+  ) => void;
   initialFood?: CustomFood;
   initialConsumedAmount?: number;
   mode?: "CUSTOM" | "EDIT_RECORD" | "AI_REVIEW" | "ADD_RECORD";
@@ -101,6 +118,14 @@ export const CustomFoodModal: React.FC<CustomFoodModalProps> = ({
     return 1;
   });
   
+  const initialCloudLink = React.useMemo(() => {
+    const extracted = extractCloudLinkFromId(initialFood?.id);
+    const oldCloudDocId = (initialFood?.cloudDocId || extracted.cloudDocId || '').trim() || undefined;
+    const oldCloudSource: CloudFoodSource | undefined =
+      initialFood?.cloudSource || extracted.cloudSource || (oldCloudDocId ? 'cloud_foods' : undefined);
+    return { oldCloudDocId, oldCloudSource };
+  }, [initialFood?.id, initialFood?.cloudDocId, initialFood?.cloudSource]);
+
   const isOfficialTfda = isTfdaFood({ id: initialFood?.id, brand });
   const [shareToCloud, setShareToCloud] = useState<boolean>(() => {
     const initFoodObj = initialFood || { brand: brand || '' };
@@ -110,6 +135,36 @@ export const CustomFoodModal: React.FC<CustomFoodModalProps> = ({
     return initialFood?.isSharedToCloud !== undefined ? initialFood.isSharedToCloud : true;
   });
   const [isSharing, setIsSharing] = useState<boolean>(false);
+
+  const cloudDocChangeInfo = React.useMemo(() => {
+    if (!shareToCloud || isOfficialTfda || !initialCloudLink.oldCloudDocId) {
+      return { willChange: false };
+    }
+    const trimmedBrand = brand.trim();
+    const effectiveBrand = trimmedBrand
+      ? trimmedBrand
+      : (mode === 'AI_REVIEW' || initialFood?.id?.startsWith('ai_') ? 'AI辨識' : '自訂');
+    return resolveCloudDocIdChange({
+      oldCloudDocId: initialCloudLink.oldCloudDocId,
+      oldCloudSource: initialCloudLink.oldCloudSource,
+      targetSource: initialCloudLink.oldCloudSource || 'cloud_foods',
+      brand: effectiveBrand,
+      name,
+      servingUnit: servingUnit || 'g',
+      barcode,
+    });
+  }, [
+    shareToCloud,
+    isOfficialTfda,
+    initialCloudLink.oldCloudDocId,
+    initialCloudLink.oldCloudSource,
+    brand,
+    mode,
+    initialFood?.id,
+    name,
+    servingUnit,
+    barcode,
+  ]);
 
   const foodInitKey = initialFood
     ? `${initialFood.id || ''}_${initialFood.name || ''}_${initialConsumedAmount ?? ''}_${mode}`
@@ -193,14 +248,28 @@ export const CustomFoodModal: React.FC<CustomFoodModalProps> = ({
   };
 
   const executeSave = (foodToSave: CustomFood, consumed: number, doUpload: boolean) => {
-    // 1. If user chose to share to cloud and it's not TFDA, run upload in the background (fire-and-forget)
-    // Only upload here for CUSTOM or other modes. For ADD_RECORD, we delegate to the parent to normalize the ID.
-    if (doUpload && !isTfdaFood(foodToSave) && mode !== "ADD_RECORD") {
-      CloudFoodService.uploadInBackground(foodToSave);
+    const syncOptions: CustomFoodSaveSyncOptions = {
+      oldCloudDocId: initialCloudLink.oldCloudDocId,
+      oldCloudSource: initialCloudLink.oldCloudSource,
+    };
+
+    // 1. Immediately persist locally first via parent callback
+    onSave(foodToSave, consumed, currentMealType, syncOptions);
+
+    // 2. If user chose to share to cloud and it's not TFDA, run upload in background
+    //    (For ADD_RECORD / EDIT_RECORD, parent coordinates persistence & background upload with fixed ID)
+    if (doUpload && !isTfdaFood(foodToSave) && mode !== "ADD_RECORD" && mode !== "EDIT_RECORD") {
+      CloudFoodService.uploadInBackground(foodToSave, syncOptions, (res) => {
+        if (res.success && res.cloudDocId) {
+          StorageService.updateCustomFoodCloudMeta(foodToSave.id, {
+            cloudDocId: res.cloudDocId,
+            cloudSource: res.cloudSource,
+            cloudUpdatedAt: res.cloudUpdatedAt,
+          });
+        }
+      });
     }
 
-    // 2. Immediately persist locally and close modal without delay
-    onSave(foodToSave, consumed, currentMealType);
     onClose();
   };
 
@@ -215,11 +284,15 @@ export const CustomFoodModal: React.FC<CustomFoodModalProps> = ({
           servingUnit: food.servingUnit,
         });
 
-        if (preCheck.exists && preCheck.existingFood) {
+        const isOwnLinkedDoc =
+          Boolean(initialCloudLink.oldCloudDocId) &&
+          preCheck.targetDocId === initialCloudLink.oldCloudDocId;
+
+        if (preCheck.exists && preCheck.existingFood && !isOwnLinkedDoc) {
           setIsSharing(false);
           const isIdentical = !isFoodInfoModified(food, preCheck.existingFood);
           if (!isIdentical) {
-            // Show duplicate resolution dialog only if fields differ
+            // Show duplicate resolution dialog only if fields differ against another cloud doc
             setDuplicateModal({
               show: true,
               existingFood: preCheck.existingFood,
@@ -262,8 +335,16 @@ export const CustomFoodModal: React.FC<CustomFoodModalProps> = ({
     }
     const normalizedBrand = normalizeBrandName(finalBrand);
 
+    // Plan A: Keep existing custom food ID permanently immutable.
+    // Only allocate a new fixed custom ID when creating a new food or editing a pure cloud item for the first time.
+    const existingId = (initialFood?.id || '').trim();
+    const stableId =
+      existingId && hasCustomId(existingId)
+        ? existingId
+        : generateStableCustomFoodId();
+
     const food: CustomFood = {
-      id: initialFood?.id || 'custom_' + Date.now(),
+      id: stableId,
       name: name.trim(),
       brand: normalizedBrand,
       servingAmount: parsedDefault,
@@ -280,6 +361,9 @@ export const CustomFoodModal: React.FC<CustomFoodModalProps> = ({
       updatedAt: Date.now(),
       aiSource: initialFood?.aiSource,
       isSharedToCloud: shareToCloud && !isTfdaFood({ id: initialFood?.id, brand: normalizedBrand }),
+      cloudDocId: initialCloudLink.oldCloudDocId,
+      cloudSource: initialCloudLink.oldCloudSource,
+      cloudUpdatedAt: initialFood?.cloudUpdatedAt,
     };
 
     // Check if serving size or unit changed compared to initial values
@@ -917,6 +1001,7 @@ export const CustomFoodModal: React.FC<CustomFoodModalProps> = ({
                 </div>
               </div>
             ) : (
+              <>
               <div className="mt-4 p-3.5 bg-sky-50/80 border border-sky-100 rounded-2xl flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
                   <div className="p-2 bg-sky-600 text-white rounded-xl shadow-xs">
@@ -939,6 +1024,15 @@ export const CustomFoodModal: React.FC<CustomFoodModalProps> = ({
                   <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-sky-600"></div>
                 </label>
               </div>
+              {cloudDocChangeInfo.willChange && (
+                <div className="mt-2 p-2.5 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-2 text-[11px] text-amber-800">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    偵測到名稱／品牌／單位變動，儲存並同步雲端後，系統會先寫入新雲端文件再自動清理舊文件（本機固定 ID 保持不變）。
+                  </span>
+                </div>
+              )}
+              </>
             )}
 
             {/* Google Drive Personal Backup Notice */}
@@ -1056,6 +1150,9 @@ export const CustomFoodModal: React.FC<CustomFoodModalProps> = ({
                     servingAmount: ef.servingAmount,
                     servingUnit: ef.servingUnit,
                     barcode: ef.barcode || duplicateModal.pendingFood.barcode,
+                    cloudDocId: ef.id,
+                    cloudSource: 'cloud_foods',
+                    cloudUpdatedAt: ef.updatedAt || Date.now(),
                     isSharedToCloud: false,
                   };
                   const consumed = duplicateModal.pendingConsumedAmount;

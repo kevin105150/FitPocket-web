@@ -4,45 +4,25 @@ import {
   setDoc,
   getDoc,
   getDocs,
+  deleteDoc,
   query,
   where,
   limit,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { CloudFood, CustomFood, FoodSearchResult } from '../types';
+import { CloudFood, CloudFoodSource, CustomFood, FoodSearchResult } from '../types';
+import {
+  CloudSyncCleanupOptions,
+  CloudSyncCleanupResult,
+  executeCloudSyncWithCleanup,
+  generateDeterministicDocIdForSource,
+  normalizeBrandName,
+  resolveCloudDocIdChange,
+} from '../utils/foodIdentity';
 
 const COLLECTION_NAME = 'cloud_foods';
 
-/**
- * Normalizes brand names, especially for Taiwanese convenience stores:
- * 7-11 / 7-Eleven / 統一超商 -> '7-11'
- * 全家 / 全家便利商店 / FamilyMart -> '全家'
- * 萊爾富 / Hi-Life -> '萊爾富'
- * OK / OK超商 / OK·MART / OKmart -> 'OK'
- */
-export function normalizeBrandName(brandName: string): string {
-  const b = (brandName || '').trim();
-  if (!b || b === '自訂飲食') return '自訂';
-
-  // Check 7-11
-  if (/^(7-?11|7-?eleven|seven(-?eleven)?|統一超商|小七|711)$/i.test(b) || /7-?eleven/i.test(b) || /統一超商/.test(b)) {
-    return '7-11';
-  }
-  // Check 全家
-  if (/^(全家(便利商店)?|familymart)$/i.test(b) || /全家便利商店/.test(b) || /familymart/i.test(b)) {
-    return '全家';
-  }
-  // Check 萊爾富
-  if (/^(萊爾富(便利商店)?|hi-?life)$/i.test(b) || /萊爾富/.test(b) || /hi-?life/i.test(b)) {
-    return '萊爾富';
-  }
-  // Check OK
-  if (/^(ok(超商|便利商店|mart|·mart)?)$/i.test(b) || /ok(超商|mart|·mart)/i.test(b)) {
-    return 'OK';
-  }
-
-  return b;
-}
+export { normalizeBrandName, resolveCloudDocIdChange };
 
 /**
  * Checks whether a food belongs to the official Taiwan TFDA (衛福部) database.
@@ -89,34 +69,16 @@ export function isFoodInfoModified(foodA: CustomFood | CloudFood, foodB: CustomF
 }
 
 /**
- * Simple deterministic string hash to produce safe, clean alphanumeric Firestore document IDs.
- */
-function safeStringHash(str: string): string {
-  let hash = 5381;
-  for (let i = 0; i < str.length; i++) {
-    hash = ((hash << 5) + hash) + str.charCodeAt(i);
-    hash = hash & hash; // Convert to 32bit integer
-  }
-  return Math.abs(hash).toString(36);
-}
-
-/**
  * Generates a clean, deterministic Cloud Document ID based primarily on:
  * Brand + Food Name + Serving Unit
  * (e.g. "cf_7-11_茶葉蛋_顆_a1b2c3")
  */
 export function generateDeterministicCloudId(brand: string, name: string, servingUnit: string): string {
-  const normBrand = normalizeBrandName(brand);
-  const cleanBrand = normBrand.toLowerCase().replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '');
-  const cleanName = name.trim().toLowerCase().replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '');
-  const cleanUnit = (servingUnit || 'g').trim().toLowerCase().replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '');
-
-  const rawKey = `${normBrand}___${name.trim()}___${cleanUnit}`;
-  const hash = safeStringHash(rawKey);
-
-  const prefix = cleanBrand ? `${cleanBrand}_` : '';
-  const namePart = cleanName.slice(0, 16);
-  return `cf_${prefix}${namePart}_${hash}`;
+  return generateDeterministicDocIdForSource('cloud_foods', {
+    brand,
+    name,
+    servingUnit,
+  });
 }
 
 export interface CloudPreCheckResult {
@@ -191,7 +153,10 @@ export const CloudFoodService = {
    * 2. 打開 cloud_foods 開關: Food must have isSharedToCloud === true.
    * 3. 營養素等資訊被修改過才更新: If item exists in cloud_foods, update ONLY if nutrition/info was modified.
    */
-  async uploadToCloudDatabase(food: CustomFood): Promise<{ success: boolean; food?: CloudFood; reason?: string }> {
+  async uploadToCloudDatabase(
+    food: CustomFood,
+    options?: CloudSyncCleanupOptions
+  ): Promise<CloudSyncCleanupResult> {
     // 1. 衛福部資料不進去
     if (isTfdaFood(food)) {
       console.warn('[CloudFoodService] 衛福部官方資料不發佈至雲端資料庫');
@@ -204,77 +169,109 @@ export const CloudFoodService = {
       return { success: false, reason: '未開啟同步至雲端資料庫開關' };
     }
 
+    const targetSource: CloudFoodSource = options?.targetSource || food.cloudSource || 'cloud_foods';
     const normalizedBrand = normalizeBrandName(food.brand || '');
-    const deterministicId = generateDeterministicCloudId(normalizedBrand, food.name, food.servingUnit || 'g');
-
-    // 3. 營養素等資訊被修改過才更新
-    try {
-      const preCheck = await this.preCheckCloudFood({
-        name: food.name,
-        brand: normalizedBrand,
-        servingUnit: food.servingUnit || 'g',
-      });
-
-      if (preCheck.exists && preCheck.existingFood) {
-        const modified = isFoodInfoModified(food, preCheck.existingFood);
-        if (!modified) {
-          console.log('[CloudFoodService] 營養素等資訊未經修改，跳過 cloud_foods 更新:', food.name);
-          return {
-            success: true,
-            food: preCheck.existingFood,
-            reason: '營養素等資訊未經過修改，無需更新雲端資料庫',
-          };
-        }
-      }
-    } catch (err) {
-      console.warn('[CloudFoodService] preCheck warning:', err);
-    }
-
-    const cloudFood: CloudFood = {
-      id: deterministicId,
-      name: food.name.trim(),
+    const deterministicId = generateDeterministicDocIdForSource(targetSource, {
       brand: normalizedBrand,
-      servingAmount: Number(food.servingAmount) || 100,
+      name: food.name,
       servingUnit: food.servingUnit || 'g',
-      calories: Number(food.calories) || 0,
-      carbs: Number(food.carbs) || 0,
-      sugars: Number(food.sugars) || 0,
-      fiber: Number(food.fiber) || 0,
-      protein: Number(food.protein) || 0,
-      fat: Number(food.fat) || 0,
-      sodium: Number(food.sodium) || 0,
-      potassium: Number(food.potassium) || 0,
-      imageUrl: food.imageUrl || '',
-      barcode: food.barcode?.trim() || '',
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
+      barcode: food.barcode,
+    });
+    const oldCloudDocId = (options?.oldCloudDocId ?? food.cloudDocId ?? '').trim();
+    const oldCloudSource: CloudFoodSource | undefined = options?.oldCloudSource ?? food.cloudSource;
+    const isDocIdChanged =
+      Boolean(oldCloudDocId) &&
+      oldCloudSource === targetSource &&
+      Boolean(deterministicId) &&
+      deterministicId !== oldCloudDocId;
 
-    try {
-      const docRef = doc(db, COLLECTION_NAME, deterministicId);
-      await setDoc(docRef, cloudFood, { merge: true });
-      console.log('[CloudFoodService] 已更新 cloud_foods:', food.name);
-      return { success: true, food: cloudFood };
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `${COLLECTION_NAME}/${deterministicId}`);
-      return { success: false, reason: '寫入雲端失敗' };
+    // 3. 若文件 ID 未變更且營養素等資訊未修改，跳過寫入並直接回傳雲端關聯資訊
+    if (!isDocIdChanged && targetSource === 'cloud_foods') {
+      try {
+        const preCheck = await this.preCheckCloudFood({
+          name: food.name,
+          brand: normalizedBrand,
+          servingUnit: food.servingUnit || 'g',
+        });
+
+        if (preCheck.exists && preCheck.existingFood) {
+          const modified = isFoodInfoModified(food, preCheck.existingFood);
+          if (!modified) {
+            console.log('[CloudFoodService] 營養素等資訊未經修改，跳過 cloud_foods 更新:', food.name);
+            return {
+              success: true,
+              food: preCheck.existingFood,
+              cloudDocId: preCheck.targetDocId,
+              cloudSource: targetSource,
+              cloudUpdatedAt: preCheck.existingFood.updatedAt || Date.now(),
+              reason: '營養素等資訊未經過修改，無需更新雲端資料庫',
+            };
+          }
+        }
+      } catch (err) {
+        console.warn('[CloudFoodService] preCheck warning:', err);
+      }
     }
+
+    const result = await executeCloudSyncWithCleanup(
+      food,
+      {
+        oldCloudDocId: oldCloudDocId || undefined,
+        oldCloudSource,
+        targetSource,
+        now: options?.now,
+      },
+      {
+        readDoc: async (source, docId) => {
+          const snap = await getDoc(doc(db, source, docId));
+          return snap.exists() ? (snap.data() as CloudFood) : null;
+        },
+        writeDoc: async (source, docId, data) => {
+          try {
+            await setDoc(doc(db, source, docId), data, { merge: true });
+            console.log(`[CloudFoodService] 已寫入新雲端文件 ${source}/${docId}:`, food.name);
+          } catch (err) {
+            handleFirestoreError(err, OperationType.WRITE, `${source}/${docId}`);
+            throw err;
+          }
+        },
+        deleteDoc: async (source, docId) => {
+          await deleteDoc(doc(db, source, docId));
+          console.log(`[CloudFoodService] 已清理舊雲端文件 ${source}/${docId}`);
+        },
+      }
+    );
+
+    if (result.cleanupWarning) {
+      console.warn('[CloudFoodService]', result.cleanupWarning);
+    }
+
+    return result;
   },
 
   /**
    * Uploads custom food to Firestore cloud database in the background (fire-and-forget).
-   * Does NOT block the UI, avoiding long saving delays for the user.
+   * Writes the new cloud document first, then deletes old docId if changed.
    */
-  uploadInBackground(food: CustomFood): void {
+  uploadInBackground(
+    food: CustomFood,
+    options?: CloudSyncCleanupOptions,
+    onSynced?: (result: CloudSyncCleanupResult) => void
+  ): void {
     if (isTfdaFood(food)) return;
     if (food.isSharedToCloud === false) return;
 
-    // Execute asynchronously in background
     Promise.resolve().then(async () => {
       try {
-        const res = await CloudFoodService.uploadToCloudDatabase(food);
+        const res = await CloudFoodService.uploadToCloudDatabase(food, options);
         if (res.success) {
           console.log('[CloudFoodService] Background sync result:', food.name, res.reason || '已同步');
+          if (res.cleanupWarning) {
+            console.warn('[CloudFoodService] Background cleanup warning:', res.cleanupWarning);
+          }
+          if (onSynced) {
+            onSynced(res);
+          }
         } else {
           console.log('[CloudFoodService] Background sync skipped:', food.name, res.reason || '');
         }
@@ -313,6 +310,7 @@ export const CloudFoodService = {
               barcode.includes(qStr);
             
             if (matchesQuery) {
+              const rawDocId = String(docSnap.id || data.id || '');
               results.push({
                 id: `${idPrefix}_${data.id || docSnap.id}`,
                 name: name,
@@ -332,6 +330,10 @@ export const CloudFoodService = {
                 isLocalPreset: false,
                 isUserCustom: false,
                 isCloudPreset: true,
+                cloudDocId: rawDocId,
+                cloudSource: colName as CloudFoodSource,
+                cloudUpdatedAt: Number(data.updatedAt) || 0,
+                updatedAt: Number(data.updatedAt) || 0,
                 barcode: barcode,
               });
             }
@@ -421,6 +423,10 @@ export const CloudFoodService = {
               isLocalPreset: false,
               isUserCustom: false,
               isCloudPreset: true,
+              cloudDocId: String(querySnap.docs[0].id || data.id || ''),
+              cloudSource: colInfo.name as CloudFoodSource,
+              cloudUpdatedAt: Number(data.updatedAt) || 0,
+              updatedAt: Number(data.updatedAt) || 0,
               barcode: data.barcode,
             };
           }

@@ -38,6 +38,11 @@ import { CustomFood, FoodSearchResult, MealType, FoodRecord } from '../types';
 import { StorageService } from '../services/storage';
 import { CloudFoodService, normalizeBrandName } from '../services/cloudFoodService';
 import { OpenFoodService } from '../services/openFoodService';
+import {
+  isCloudLinkedFood,
+  isLocalCustomFood,
+  mergeSearchResultsSafe,
+} from '../utils/foodIdentity';
 import { FamilyCacheService } from '../services/familyCacheService';
 import { McdonaldCacheService } from '../services/mcdonaldCacheService';
 import { SubwayCacheService } from '../services/subwayCacheService';
@@ -242,6 +247,12 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({
         servingUnit: custom.servingUnit,
         aiSource: custom.aiSource || r.aiSource,
         isUserCustom: true,
+        isCloudPreset: Boolean(custom.cloudDocId),
+        cloudDocId: custom.cloudDocId,
+        cloudSource: custom.cloudSource,
+        cloudUpdatedAt: custom.cloudUpdatedAt,
+        updatedAt: custom.updatedAt,
+        isSharedToCloud: custom.isSharedToCloud,
         lastLoggedAmount: lastAmount,
         lastLoggedUnit: lastUnit,
         lastLoggedCalories: lastCal,
@@ -1776,6 +1787,8 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({
     setIsCloudLoading(true);
     try {
       const results = await CloudFoodService.fetchCloudFoods(queryStr);
+      // Merge cloud updates into local custom foods safely (never overwrite newer local edits)
+      StorageService.mergeCloudFoods(results);
       setCloudFoods(results);
     } catch (e) {
       console.warn('Error loading cloud foods:', e);
@@ -1869,24 +1882,7 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({
     let list: FoodSearchResult[] = [];
 
     if (activeTab === 'ALL') {
-      const seenKeys = new Set<string>();
-      const deduped: FoodSearchResult[] = [];
-
-      const addUnique = (item: FoodSearchResult) => {
-        const keys = getFoodIdentityKeys(item);
-        if (keys.some((k) => seenKeys.has(k))) return;
-        keys.forEach((k) => seenKeys.add(k));
-        deduped.push(item);
-      };
-
-      // 1. Local foods (presets + custom)
-      local.forEach(addUnique);
-      // 2. Cloud foods (cloud_foods)
-      cloudFoods.forEach(addUnique);
-      // 3. FamilyMart scraper results if available
-      familyResults.forEach(addUnique);
-
-      list = deduped;
+      list = mergeSearchResultsSafe([local, cloudFoods, familyResults]);
     } else if (activeTab === 'OFFICIAL') {
       list = local.filter(
         (f) =>
@@ -1896,7 +1892,7 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({
           f.id.startsWith('tfda_')
       );
     } else if (activeTab === 'CUSTOM') {
-      list = local.filter((f) => f.isUserCustom);
+      list = local.filter((f) => isLocalCustomFood(f));
     } else if (activeTab === 'FAMILY') {
       list = familyResults;
     } else if (activeTab === 'OPEN_FOOD') {
@@ -1963,24 +1959,7 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({
   }, [allTimeHistorySearchResult, searchQuery]);
 
   const globalFoods = useMemo(() => {
-    const seenKeys = new Set<string>();
-    const deduped: FoodSearchResult[] = [];
-
-    const addUnique = (item: FoodSearchResult) => {
-      const keys = getFoodIdentityKeys(item);
-      if (keys.some((k) => seenKeys.has(k))) return;
-      keys.forEach((k) => seenKeys.add(k));
-      deduped.push(item);
-    };
-
-    // 1. Local presets & customs
-    localFoodsSnapshot.forEach(addUnique);
-    // 2. Cloud foods
-    cloudFoods.forEach(addUnique);
-    // 3. FamilyMart scraper results
-    familyResults.forEach(addUnique);
-
-    return deduped;
+    return mergeSearchResultsSafe([localFoodsSnapshot, cloudFoods, familyResults]);
   }, [localFoodsSnapshot, cloudFoods, familyResults]);
 
   const matchedGlobal = useMemo(() => {
@@ -5838,6 +5817,16 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({
                           {food.name}
                         </h4>
                         <div className="inline-flex items-center gap-1 shrink-0">
+                          {isLocalCustomFood(food) && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-md whitespace-nowrap">
+                              自訂
+                            </span>
+                          )}
+                          {isCloudLinkedFood(food) && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 bg-sky-50 text-sky-700 border border-sky-200 rounded-md whitespace-nowrap">
+                              雲端
+                            </span>
+                          )}
                           <button
                             type="button"
                             onClick={(e) => {
@@ -6198,6 +6187,16 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({
                               {food.name}
                             </h4>
                             <div className="inline-flex items-center gap-1 shrink-0">
+                                {isLocalCustomFood(food) && (
+                                  <span className="text-[10px] font-bold px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-md whitespace-nowrap">
+                                    自訂
+                                  </span>
+                                )}
+                                {isCloudLinkedFood(food) && (
+                                  <span className="text-[10px] font-bold px-1.5 py-0.5 bg-sky-50 text-sky-700 border border-sky-200 rounded-md whitespace-nowrap">
+                                    雲端
+                                  </span>
+                                )}
                                 <button
                                   type="button"
                                   onClick={(e) => {
